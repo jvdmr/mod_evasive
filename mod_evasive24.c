@@ -99,7 +99,6 @@ static struct ntt_node *c_ntt_next(struct ntt *ntt, struct ntt_c *c);
 
 struct pcre_node {
     pcre2_code *re;
-    pcre2_match_data *match_data;
 };
 
 struct pcre_vector {
@@ -374,7 +373,6 @@ static const char *pcre_vector_push(struct pcre_vector *vec, const char *uri_re)
     int errornumber;
     PCRE2_SIZE erroroffset;
     PCRE2_SPTR pattern;
-    pcre2_match_data *match_data;
 
     pattern = (PCRE2_SPTR) uri_re;
 
@@ -396,17 +394,9 @@ static const char *pcre_vector_push(struct pcre_vector *vec, const char *uri_re)
         return NULL;
     }
 
-    match_data = pcre2_match_data_create_from_pattern(re, NULL);
-    if (!match_data) {
-        ap_log_error(APLOG_MARK, APLOG_ERR, 0, ap_server_conf, "Failed to allocate PCRE2 match data");
-        pcre2_code_free(re);
-        return NULL;
-    }
-
     newdata = ev_reallocarray(vec->data, vec->size + 1, sizeof(*(vec->data)));
     if (!newdata) {
         ap_log_error(APLOG_MARK, APLOG_ERR, 0, ap_server_conf, "Failed to allocate array for URI list");
-        pcre2_match_data_free(match_data);
         pcre2_code_free(re);
         return NULL;
     }
@@ -414,7 +404,6 @@ static const char *pcre_vector_push(struct pcre_vector *vec, const char *uri_re)
 
     vec->data[vec->size++] = (struct pcre_node) {
         .re = re,
-        .match_data = match_data,
     };
 
     return NULL;
@@ -446,7 +435,6 @@ static void pcre_vector_destroy(struct pcre_vector *vec)
     for (size_t i = 0; i < vec->size; i++) {
         struct pcre_node *node = &vec->data[i];
         pcre2_code_free(node->re);
-        pcre2_match_data_free(node->match_data);
     }
 
     free(vec->data);
@@ -649,6 +637,12 @@ static int pcre_vector_match(const char *uri, const struct pcre_vector *vec) {
 
     for (size_t i = 0; i < vec->size; i++) {
         const struct pcre_node *node = &vec->data[i];
+        /* Per-call match data: threads of the worker/event MPM must not share it */
+        pcre2_match_data *match_data = pcre2_match_data_create_from_pattern(node->re, NULL);
+
+        if (!match_data) {
+            continue;
+        }
 
         rc = pcre2_match(
                 node->re,             /* the compiled pattern */
@@ -656,8 +650,10 @@ static int pcre_vector_match(const char *uri, const struct pcre_vector *vec) {
                 subject_length,       /* the length of the subject */
                 0,                    /* start at offset 0 in the subject */
                 0,                    /* default options */
-                node->match_data,     /* block for storing the result */
+                match_data,           /* block for storing the result */
                 NULL);                /* use default match context */
+
+        pcre2_match_data_free(match_data);
 
         if (rc >= 0) {
             // match
